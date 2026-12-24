@@ -1,0 +1,61 @@
+name: 每日更新ETF份额
+
+on:
+  schedule:
+    # UTC 时间，对应北京时间 17:43 / 19:17 / 21:23（收盘后发布窗口）与次日 09:37（补漏）。
+    # 避开整点 cron 高峰；脚本幂等，无新交易日数据时不产生提交。
+    - cron: "43 9 * * *"
+    - cron: "17 11 * * *"
+    - cron: "23 13 * * *"
+    - cron: "37 1 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-etf-shares
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 安装依赖
+        run: pip install requests
+
+      - name: 抓取并更新 index.html
+        run: python scripts/update.py
+
+      - name: 提交并推送变更
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          if git diff --cached --quiet; then
+            echo "数据无变化，跳过提交"
+            exit 0
+          fi
+          LAST_DATE=$(python -c "s=open('index.html',encoding='utf-8').read();p=s.index('const {raw,names,codes,dates,events,urls}=')+len('const {raw,names,codes,dates,events,urls}=');import json;print(json.JSONDecoder().raw_decode(s[p:])[0]['dates'][-1])")
+          git commit -m "chore(data): ETF份额更新至 ${LAST_DATE}"
+          for i in 1 2 3 4 5; do
+            if git fetch origin main && git rebase origin/main && git push origin HEAD:main; then
+              echo "推送成功（第 $i 次）"
+              exit 0
+            fi
+            git rebase --abort 2>/dev/null || true
+            echo "推送冲突或失败，第 $i 次重试..."
+            sleep $((i * 3))
+          done
+          echo "多次重试后仍推送失败" >&2
+          exit 1
