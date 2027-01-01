@@ -101,8 +101,8 @@ header{margin-bottom:10px}
 #history small{width:100%;color:#96551a;overflow-wrap:anywhere}
 @media(max-width:760px){#updates{margin-bottom:10px;gap:4px}#updates summary,#check{font-size:12px}#history div{gap:2px 8px}}
 #m{margin-top:6px}
-#plot{touch-action:none;cursor:grab}
-#plot.moving{cursor:grabbing}
+#mainGestures{position:absolute;inset:0 0 auto;touch-action:none;cursor:grab}
+#plot.moving #mainGestures{cursor:grabbing}
 #legend span{display:grid;grid-template-columns:auto 1fr auto;align-items:center;column-gap:5px;line-height:1.4}
 #legend i{margin:0}
 #legend em{grid-column:2/4;text-align:right;font:12px/1.4 system-ui;font-variant-numeric:tabular-nums}
@@ -113,7 +113,7 @@ header{margin-bottom:10px}
 #windowbar{margin-top:5px}
 @media(max-width:760px),(pointer:coarse){#legend span{font-size:12px}#legend b{font-size:13px}}
 #plotWrap{position:relative}
-#plot{touch-action:none;-webkit-touch-callout:none}
+#plot{touch-action:pan-y;-webkit-touch-callout:none}
 #tip{position:absolute;z-index:5;pointer-events:none;background:#102e40f5;color:white;border-radius:10px;padding:10px 12px;box-shadow:0 5px 18px #0b253028;font-size:12px;line-height:1.8;max-width:100%}
 #tip strong{color:#b5e5dd}
 #tip{display:grid;grid-template-columns:max-content auto auto;column-gap:10px;width:max-content}
@@ -134,8 +134,8 @@ header{margin-bottom:10px}
 <section><div class="row" id="controls"><select id="mobileGroup" aria-label="指数"></select><h2 id="title"></h2><select id="ticker" aria-label="选择基金"></select></div>
 <div id="freq" class="row"><nav id="mode"><button class="active">折算份额</button><button>原始份额</button><button>总市值</button></nav><nav id="period"><button>近1月</button><button>近3月</button><button>今年</button><button>近3年</button><button class="active">全部</button></nav></div>
 <div id="range" class="row"><div><input type="date" id="from" aria-label="起始日期"> 至 <input type="date" id="to" aria-label="截止日期"></div><span id="date"></span><button id="calendar" aria-expanded="false">指定日期</button></div>
-<p id="phoneHint">轻点读数 · 长按滑动查日期 · 左右移，上滑放大，下滑缩小</p>
-<p id="m">滚轮缩放 · 按住左右拖动平移 · 悬停查看份额与每日增减</p>
+<p id="phoneHint">轻点读数 · 主图长按查日期，左右平移，上下缩放</p>
+<p id="m">主图滚轮缩放 · 主图左右拖动平移 · 悬停查看份额与每日增减</p>
 <p id="capNote" hidden></p><div id="legend"></div><div id="plotWrap"><div id="plot" tabindex="0" aria-label="份额与每日增减，左右键读数，加减键缩放"></div><div id="tip" hidden></div></div>
 <div id="windowbar">
 <div class="row"><span id="labeldates"></span><span id="count"></span></div>
@@ -271,6 +271,7 @@ function draw(){
  })
  if(!db[mode].slice(a,b+1).some(row=>shown.some(i=>row[i]!=null)))s+=text(L+W/2,(T+B)/2,'该区间尚无数据',14,muted,'middle')
  $('plot').innerHTML=frame(w,h,s+'<g id="cursor"><path d="M0,'+T+'V'+B+'M0,'+top+'V'+bottom+'" stroke="#7391a3" stroke-dasharray="3 3"/></g>')
+ $('plot').insertAdjacentHTML('beforeend','<div id="mainGestures" aria-hidden="true" style="height:'+100*B/h+'%"></div>')
  $('title').textContent=sel<0?gname[G]:names[sel]+' '+codes[sel];syncBrush();$('from').value=dates[a];$('to').value=dates[b];$('ticker').value=sel;mark('groups',G);legend(Math.min(b,Math.max(a,at)))
 }
 function refreshOverview(){
@@ -405,7 +406,7 @@ function zoom(l,r,f,factor){
  at=Math.round(a+f*(b-a))
 }
 plot.addEventListener('wheel',e=>{
- if(e.ctrlKey||e.metaKey||gesture||drag||!e.deltaY)return
+ if(e.target.id!=='mainGestures'||e.ctrlKey||e.metaKey||gesture||drag||!e.deltaY)return
  hideTip()
  e.preventDefault()
  const pixels=e.deltaY*(e.deltaMode===1?16:e.deltaMode===2?300:1)
@@ -417,12 +418,12 @@ plot.addEventListener('wheel',e=>{
 plot.onpointerdown=e=>{
  if(gesture||drag||!e.isPrimary||e.button!==0)return
  const f=fraction(e.clientX)
- gesture={id:e.pointerId,x:e.clientX,y:e.clientY,l:a,r:b,f,touch:e.pointerType==='touch'}
+ gesture={main:e.target.id==='mainGestures',id:e.pointerId,x:e.clientX,y:e.clientY,l:a,r:b,f,touch:e.pointerType==='touch'}
  plot.setPointerCapture(e.pointerId)
  const g=gesture
  g.dismiss=!tip.hidden&&at===Math.round(a+f*(b-a))
  hideTip()
- if(g.touch)g.timer=setTimeout(()=>{
+ if(g.main&&g.touch)g.timer=setTimeout(()=>{
   if(gesture===g&&!g.axis){g.axis='inspect';inspect(g.x,g.y)}
  },330)
 }
@@ -433,13 +434,14 @@ plot.onpointermove=e=>{
   if(e.pointerType!=='touch'&&!paint)inspect(e.clientX,e.clientY)
   return
  }
- if(e.pointerId!==g.id)return
+ if(e.pointerId!==g.id||g.axis==='cancel')return
  if(g.axis==='inspect'){inspect(e.clientX,g.y);return}
  const dx=e.clientX-g.x,dy=e.clientY-g.y
  if(!g.axis){
   if(Math.max(Math.abs(dx),Math.abs(dy))<(g.touch?6:2))return
   clearTimeout(g.timer)
   hideTip()
+  if(!g.main){g.axis='cancel';return}
   g.axis=g.touch&&Math.abs(dy)>Math.abs(dx)?'zoom':'pan'
   plot.classList.add('moving')
  }
