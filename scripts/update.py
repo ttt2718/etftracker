@@ -2,6 +2,7 @@
 """增量抓取沪深交易所 ETF 每日份额，更新 index.html 内嵌数据。"""
 
 import json
+import math
 import os
 import re
 import subprocess
@@ -21,7 +22,7 @@ CN_TZ = timezone(timedelta(hours=8))
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
-HTML_PATH = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parent.parent / "index.html"
+HTML_PATH = Path(__file__).resolve().parent.parent / "index.html"
 DATA_MARK = "const {raw,names,codes,dates,events,urls}="
 
 SSE_URL = (
@@ -30,7 +31,7 @@ SSE_URL = (
     "&pageHelp.cacheSize=1&pageHelp.endPage=1"
     "&sqlId=COMMON_SSE_ZQPZ_ETFZL_XXPL_ETFGM_SEARCH_L&STAT_DATE={date}"
 )
-SZSE_URL = "https://fund.szse.cn/api/report/ShowReport/data"
+SZSE_REPORTS = (("www.szse.cn", "scsj_fund_jjgm"), ("fund.szse.cn", "fund_jjgm"))
 
 
 def curl_get_json(url, headers):
@@ -45,6 +46,18 @@ def curl_get_json(url, headers):
     except Exception:
         pass
     return None
+
+
+def parse_sse(payload, ds):
+    rows = payload.get("result")
+    if not isinstance(rows, list) or payload.get("actionErrors"):
+        raise ValueError("上交所报表异常")
+    if any(row.get("STAT_DATE") != ds for row in rows):
+        raise ValueError("上交所报表日期不符")
+    return {
+        str(x["SEC_CODE"]).strip(): round(float(str(x["TOT_VOL"]).replace(",", "")) / 10000, 8)
+        for x in rows if x.get("SEC_CODE") and x.get("TOT_VOL") is not None
+    }
 
 
 class SSEClient:
@@ -68,11 +81,7 @@ class SSEClient:
             try:
                 r = self.session.get(url, timeout=15, verify=False)
                 if r.text.strip():
-                    rows = r.json().get("result", [])
-                    return {
-                        str(x["SEC_CODE"]).strip(): round(float(str(x["TOT_VOL"]).replace(",", "")) / 10000.0, 8)
-                        for x in rows if x.get("SEC_CODE") and x.get("TOT_VOL") is not None
-                    }
+                    return parse_sse(r.json(), ds)
             except Exception:
                 pass
             if attempt == 2:
@@ -81,44 +90,59 @@ class SSEClient:
         j = curl_get_json(url, {"User-Agent": UA, "Referer": "https://www.sse.com.cn/",
                                 "Cookie": "; ".join(f"{k}={v}" for k, v in self.session.cookies.items())})
         if isinstance(j, dict):
-            return {
-                str(x["SEC_CODE"]).strip(): round(float(str(x["TOT_VOL"]).replace(",", "")) / 10000.0, 8)
-                for x in j.get("result", []) if x.get("SEC_CODE") and x.get("TOT_VOL") is not None
-            }
+            try:
+                return parse_sse(j, ds)
+            except (KeyError, TypeError, ValueError):
+                pass
         return None
 
 
-def fetch_szse_code(code, start, end):
+def fetch_szse_report(code, start, end, host, catalog):
     """深市基金规模报表 current_size(万份) -> 亿份，返回 {date: 亿份}。"""
-    headers = {"User-Agent": UA, "Referer": "https://fund.szse.cn/"}
+    url = f"https://{host}/api/report/ShowReport/data"
+    headers = {"User-Agent": UA, "Referer": f"https://{host}/"}
     sess = requests.Session()
     sess.headers.update(headers)
     out = {}
     page, pages = 1, 1
     while page <= pages:
-        params = {"SHOWTYPE": "JSON", "CATALOGID": "fund_jjgm", "TABKEY": "tab1",
+        params = {"SHOWTYPE": "JSON", "CATALOGID": catalog, "TABKEY": "tab1",
                   "txtDm": code, "txtStart": start, "txtEnd": end, "PAGENO": str(page)}
+        if catalog == "scsj_fund_jjgm":
+            params["jjlb"] = "ETF"
         blocks = None
-        for attempt in range(1, 5):
+        for attempt in range(1, 3):
             try:
-                r = sess.get(SZSE_URL, params=params, timeout=15)
+                r = sess.get(url, params=params, timeout=10)
+                r.raise_for_status()
                 blocks = r.json()
                 break
             except Exception:
                 time.sleep(0.8 * attempt)
         if not blocks:
-            blocks = curl_get_json(SZSE_URL + "?" + requests.compat.urlencode(params), headers)
-        if not blocks:
-            return None if not out else out
+            blocks = curl_get_json(url + "?" + requests.compat.urlencode(params), headers)
+        if not isinstance(blocks, list) or not blocks:
+            return None
         meta = blocks[0].get("metadata", {})
         pages = int(meta.get("pagecount", 1) or 1)
         for row in blocks[0].get("data", []):
             d, cs = row.get("size_date"), row.get("current_size")
-            if d and cs:
+            if d and cs and str(row.get("fund_code", "")).strip() == code:
                 out[d[:10]] = round(float(str(cs).replace(",", "")) / 10000.0, 8)
         page += 1
         time.sleep(0.15)
     return out
+
+
+def fetch_szse_code(code, start, end):
+    for host, catalog in SZSE_REPORTS:
+        try:
+            result = fetch_szse_report(code, start, end, host, catalog)
+            if result:
+                return result
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return None
 
 
 def fetch_radar_fallback(code, start_year, end_year):
@@ -144,17 +168,14 @@ def load_html(path):
     return text, pos, pos + end, data
 
 
-def main():
-    text, js, je, data = load_html(HTML_PATH)
-    codes, dates, raw = data["codes"], data["dates"], data["raw"]
+def collect(codes, last, today):
     sse_codes = [c for c in codes if c.startswith("5")]
     szse_codes = [c for c in codes if c.startswith("1")]
 
-    today = datetime.now(CN_TZ).date()
-    last_dt = date.fromisoformat(dates[-1])
-    start_dt = max(last_dt - timedelta(days=3), date(2018, 1, 1)) if (today - last_dt).days > 20 else last_dt
+    # 包含最后一个已知交易日，用来识别返回空表的异常接口。
+    start_dt = date.fromisoformat(last)
     start_s, today_s = start_dt.isoformat(), today.isoformat()
-    print(f"当前最新日期 {dates[-1]}，北京时间今天 {today_s}，抓取区间 {start_s} ~ {today_s}")
+    print(f"抓取区间 {start_s} ~ {today_s}")
 
     series = {c: {} for c in codes}
     sse = SSEClient()
@@ -178,36 +199,80 @@ def main():
             series[c].update(res)
         print(f"深交所 {c}: 取到 {len(res or {})} 天")
 
+    warnings = []
     if failed_days:
-        print(f"上交所部分日期直抓失败: {failed_days}，尝试 ETF Radar 存档兜底")
-        for c in sse_codes:
+        warnings.append("沪市请求失败 " + "、".join(failed_days))
+    known = {last} | {d for rows in series.values() for d in rows if last < d <= today_s}
+    for c in sse_codes:
+        missing = known - series[c].keys()
+        if missing:
             fb = fetch_radar_fallback(c, start_dt.year, today.year)
-            for d, v in fb.items():
-                series[c].setdefault(d, v)
+            for d in missing & fb.keys():
+                series[c][d] = fb[d]
+                warnings.append(f"{c} {d} 使用 Radar 存档")
+    for market, members in [("沪市", sse_codes), ("深市", szse_codes)]:
+        absent = [c for c in members if last not in series[c]]
+        if absent:
+            warnings.append(f"{market}未返回 {last} 的 " + "、".join(absent))
+    return series, warnings
 
-    changed = False
+
+def append_complete(data, series, today_s, warnings):
+    codes, dates, raw = data["codes"], data["dates"], data["raw"]
     cand = sorted({d for c in codes for d in series[c] if dates[-1] < d <= today_s})
     added = []
     for d in cand:
-        if all(d in series[c] for c in codes):
-            row = [series[c][d] for c in codes]
-            prev = raw[-1]
-            for i, (v, p) in enumerate(zip(row, prev)):
-                if p and (v / p > 1.25 or v / p < 0.8):
-                    msg = (f"⚠️ {codes[i]}({data['names'][i]}) {d} 份额变动 {v / p:.4f}x "
-                           f"({p} -> {v} 亿份)，请核实是否发生份额折算并补充 events 系数")
-                    print(msg)
-                    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-                    if summary:
-                        with open(summary, "a", encoding="utf-8") as f:
-                            f.write(msg + "\n")
-            dates.append(d)
-            raw.append(row)
-            added.append(d)
-            changed = True
+        missing = [c for c in codes if d not in series[c] or
+                   not math.isfinite(series[c][d]) or series[c][d] <= 0]
+        if missing:
+            warnings.append(f"{d} 待补 " + "、".join(missing))
+            break  # 不跨过未集齐的交易日，否则下次增量会永久漏掉它
+        row = [series[c][d] for c in codes]
+        prev = raw[-1]
+        for i, (v, p) in enumerate(zip(row, prev)):
+            if p and (v / p > 1.25 or v / p < 0.8):
+                msg = (f"⚠️ {codes[i]}({data['names'][i]}) {d} 份额变动 {v / p:.4f}x "
+                       f"({p} -> {v} 亿份)，请核实是否发生份额折算并补充 events 系数")
+                print(msg)
+                warnings.append(msg)
+                summary = os.environ.get("GITHUB_STEP_SUMMARY")
+                if summary:
+                    with open(summary, "a", encoding="utf-8") as f:
+                        f.write(msg + "\n")
+        dates.append(d)
+        raw.append(row)
+        added.append(d)
+    return added
 
-    if not changed:
+
+def write_status(path, data, added, warnings, failed=False):
+    status = path.with_name("status.json")
+    recent = json.loads(status.read_text(encoding="utf-8"))["recent"] if status.exists() else []
+    run = {
+        "time": datetime.now(CN_TZ).isoformat(timespec="seconds"),
+        "date": data["dates"][-1], "added": len(added),
+        "state": "error" if failed else "warning" if warnings else "ok",
+        "notes": warnings,
+    }
+    print(run)
+    snapshot = {"recent": [run, *recent[:19]], "codes": data["codes"], "events": data["events"],
+                "dates": data["dates"][-32:], "raw": data["raw"][-32:]}
+    temp = status.with_suffix(".json.tmp")
+    temp.write_text(json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n",
+                    encoding="utf-8")
+    temp.replace(status)
+
+
+def update(path):
+    text, js, je, data = load_html(path)
+    dates = data["dates"]
+    today = datetime.now(CN_TZ).date()
+    series, warnings = collect(data["codes"], dates[-1], today)
+    added = append_complete(data, series, today.isoformat(), warnings)
+
+    if not added:
         print("无新数据，index.html 保持不变")
+        write_status(path, data, added, warnings)
         return
 
     text = text[:js] + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + text[je:]
@@ -215,9 +280,17 @@ def main():
     sub = f"{dates[1].replace('-', '.')} 至 {last_new.replace('-', '.')}　共 {len(dates) - 1:,} 个交易日"
     text, n_sub = re.subn(r'(<p id="subtitle">)[^<]*(</p>)', lambda m: m.group(1) + sub + m.group(2), text, count=1)
     text = re.sub(r"txtEnd=\d{4}-\d{2}-\d{2}", f"txtEnd={last_new}", text)
-    HTML_PATH.write_text(text, encoding="utf-8", newline="\n")
+    temp = path.with_suffix(".html.tmp")
+    temp.write_text(text, encoding="utf-8", newline="\n")
+    temp.replace(path)
+    write_status(path, data, added, warnings)
     print(f"已新增 {len(added)} 个交易日 {added}，最新日期 {last_new}，共 {len(dates) - 1} 个交易日")
 
 
 if __name__ == "__main__":
-    main()
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else HTML_PATH
+    try:
+        update(path)
+    except Exception as exc:
+        write_status(path, load_html(path)[-1], [], [f"采集异常（{type(exc).__name__}）"], failed=True)
+        raise
