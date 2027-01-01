@@ -23,7 +23,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 
 HTML_PATH = Path(__file__).resolve().parent.parent / "index.html"
-DATA_MARK = "const {raw,names,codes,dates,events,urls}="
+DATA_MARK = "const {raw,names,codes,dates,events,urls,closes}="
 
 SSE_URL = (
     "https://query.sse.com.cn/commonQuery.do?isPagination=true"
@@ -161,6 +161,66 @@ def fetch_radar_fallback(code, start_year, end_year):
     return out
 
 
+def fetch_closes(code, start, end):
+    """取未复权日收盘价，缺失时按相同日期尝试腾讯日线。"""
+    market = "1" if code.startswith("5") else "0"
+    params = dict(secid=market+"."+code, fields1="f1,f2,f3", fields2="f51,f53",
+                  klt=101, fqt=0, beg=start.replace("-", ""), end="20500101", lmt=1000000)
+    out = {}
+    try:
+        r = requests.get("https://push2his.eastmoney.com/api/qt/stock/kline/get",
+                         params=params, headers={"User-Agent": UA}, timeout=7)
+        data = r.json()["data"]
+        if data["code"] == code:
+            for line in data["klines"]:
+                d, value = line.split(",")[:2]
+                price = float(value)
+                if math.isfinite(price) and price > 0:
+                    out[d] = price
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        pass
+    if start in out and end in out:
+        return out
+    symbol = ("sh" if market == "1" else "sz") + code
+    left = date.fromisoformat(start)
+    while left <= date.fromisoformat(end):
+        right = min(left + timedelta(days=800), date.fromisoformat(end))
+        try:
+            r = requests.get("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get",
+                             params={"param": f"{symbol},day,{left},{right},640,"},
+                             headers={"User-Agent": UA}, timeout=7)
+            for row in r.json()["data"][symbol]["day"]:
+                price = float(row[2])
+                if math.isfinite(price) and price > 0:
+                    out.setdefault(row[0], price)
+        except (requests.RequestException, ValueError, KeyError, TypeError, IndexError):
+            pass
+        left = right + timedelta(days=1)
+    return out
+
+
+def fill_closes(data, warnings):
+    dates, codes = data["dates"], data["codes"]
+    rows = data.setdefault("closes", [])
+    before = len(rows)
+    rows.extend([None] * len(codes) for _ in range(len(dates) - before))
+    changed = len(rows) != before
+    # 回查近期缺价，不因停牌日反复请求多年历史。
+    for i, code in enumerate(codes):
+        missing = [j for j in range(max(0, before-10), len(dates))
+                   if data["raw"][j][i] is not None and rows[j][i] is None]
+        if not missing:
+            continue
+        prices = fetch_closes(code, dates[missing[0]], dates[missing[-1]])
+        for j in missing:
+            if dates[j] in prices:
+                rows[j][i] = prices[dates[j]]
+                changed = True
+        if rows[-1][i] is None:
+            warnings.append(f"{code} 缺 {dates[-1]} 收盘价")
+    return changed
+
+
 def load_html(path):
     text = path.read_text(encoding="utf-8")
     pos = text.index(DATA_MARK) + len(DATA_MARK)
@@ -256,7 +316,7 @@ def write_status(path, data, added, warnings, failed=False):
     }
     print(run)
     snapshot = {"recent": [run, *recent[:19]], "codes": data["codes"], "events": data["events"],
-                "dates": data["dates"][-32:], "raw": data["raw"][-32:]}
+                "closes": data["closes"][-32:], "dates": data["dates"][-32:], "raw": data["raw"][-32:]}
     temp = status.with_suffix(".json.tmp")
     temp.write_text(json.dumps(snapshot, ensure_ascii=False, allow_nan=False, separators=(",", ":")) + "\n",
                     encoding="utf-8")
@@ -270,7 +330,8 @@ def update(path):
     series, warnings = collect(data["codes"], dates[-1], today)
     added = append_complete(data, series, today.isoformat(), warnings)
 
-    if not added:
+    prices_changed = fill_closes(data, warnings)
+    if not added and not prices_changed:
         print("无新数据，index.html 保持不变")
         write_status(path, data, added, warnings)
         return
